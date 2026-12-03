@@ -98,6 +98,7 @@ def _fake_get_current_user():
 
 
 def test_get_session_id_is_resolved_per_request_on_a_reused_thread(monkeypatch):
+    """One worker resolves the caller's ID for each request as users alternate."""
     app = _create_test_app()
     monkeypatch.setattr(backend_session, "get_current_user", _fake_get_current_user)
 
@@ -115,6 +116,7 @@ def test_get_session_id_is_resolved_per_request_on_a_reused_thread(monkeypatch):
 
 
 def test_get_session_id_looks_up_the_user_once_per_request(monkeypatch):
+    """Reading the caller's ID twice in one request makes one Domino user lookup."""
     app = _create_test_app()
     calls = []
 
@@ -132,7 +134,10 @@ def test_get_session_id_looks_up_the_user_once_per_request(monkeypatch):
 
 
 def test_chat_history_is_not_served_to_another_user_on_a_reused_thread(monkeypatch):
-    """Repro of DOM-83006: Bob opens chat after Alice, on the same worker thread."""
+    """The history route returns a stored transcript to its owner.
+
+    A caller with no saved history gets an empty transcript on the same worker.
+    """
     app = _create_test_app()
     app.config["TESTING"] = True
     app.register_blueprint(chat_routes.bp)
