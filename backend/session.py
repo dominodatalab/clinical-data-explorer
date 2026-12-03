@@ -1,39 +1,44 @@
-"""Per-tab session ID + MCP HTTP helpers.
+"""Per-request user identity + MCP HTTP helpers.
 
-Each browser tab/user gets a unique session ID stored in a Flask cookie.
-We forward that ID to the MCP server in the X-Session-Id header so that
-each user's DataFrame state stays isolated (the MCP server keys its
-in-memory `_sessions` dict by this header).
+The "session ID" is the Domino user ID of whoever is making the current
+request, resolved from the visiting user's Bearer token via
+`/api/users/v1/self`. It keys per-user state in this process, such as chat
+history. MCP requests forward the same Bearer token, and the MCP server
+resolves the user ID itself.
 
-The helpers (`mcp_get`, `mcp_post`) are plain
-callables that read `flask.session` / `flask.request` at call time, so
-they only work inside a Flask request context.
+The helpers (`get_session_id`, `mcp_get`, `mcp_post`) read `flask.g` /
+`flask.request` at call time, so they only work inside a Flask request
+context.
 """
-import uuid
-
-import contextvars
-from flask import session
+from flask import g
 import requests
 
 from backend.auth import get_passthrough_token
 from backend import config
 from backend.services.httpclient import get_current_user
 
-_current_user_id: contextvars.ContextVar[str] = contextvars.ContextVar('current_user_id', default=None)
 
 def get_session_id():
-    """Return the current user's ID"""
-    user_id = _current_user_id.get()
+    """Return the Domino user ID of the user making the current request.
+
+    The ID is memoized on `flask.g`, which lives for exactly one request.
+    Never memoize it in a module-level ContextVar or thread-local: gunicorn's
+    gthread workers reuse threads across requests without resetting either,
+    so the first user served by a thread would be returned for every later
+    request on that thread, leaking their chat history to other users
+    (DOM-83006).
+    """
+    user_id = g.get('current_user_id')
 
     if not user_id:
         user_id = get_current_user()['id']
-        _current_user_id.set(user_id)
+        g.current_user_id = user_id
 
     return user_id
 
 
 def mcp_get(path, session_id=None, **kwargs):
-    """GET request to MCP server with session ID header."""
+    """GET request to MCP server, authenticated as the current user."""
     headers = dict(kwargs.pop('headers', None) or {})
     headers['Authorization'] = f'Bearer {get_passthrough_token()}'
     kwargs.setdefault('timeout', config.MCP_REQUEST_TIMEOUT_SECONDS)
@@ -41,7 +46,7 @@ def mcp_get(path, session_id=None, **kwargs):
 
 
 def mcp_post(path, session_id=None, **kwargs):
-    """POST request to MCP server with session ID header."""
+    """POST request to MCP server, authenticated as the current user."""
     headers = dict(kwargs.pop('headers', None) or {})
     headers['Authorization'] = f'Bearer {get_passthrough_token()}'
     kwargs.setdefault('timeout', config.MCP_REQUEST_TIMEOUT_SECONDS)
