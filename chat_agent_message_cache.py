@@ -2,7 +2,7 @@ import sys
 import threading
 
 from cachetools import LRUCache
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, UserPromptPart
 
 import config as chat_agent_config
 
@@ -69,3 +69,16 @@ def _cap_message_history(message_history: list[ModelMessage]) -> None:
         message_history.clear()
     elif len(message_history) > cap:
         del message_history[:-cap]
+        # Never start mid-turn. A leading tool result whose tool call was cut off, or a
+        # leading model response, makes every later request malformed for the LLM.
+        while message_history and _continues_a_turn(message_history[0]):
+            del message_history[0]
+
+
+def _continues_a_turn(message) -> bool:
+    """True for messages that only make sense after an earlier one in the same turn."""
+    if isinstance(message, ModelResponse):
+        return True
+    if isinstance(message, ModelRequest):
+        return not any(isinstance(part, UserPromptPart) for part in message.parts)
+    return False

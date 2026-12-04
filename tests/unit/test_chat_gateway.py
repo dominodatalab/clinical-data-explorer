@@ -381,3 +381,76 @@ def test_chat_route_503_lists_all_three_configuration_paths(monkeypatch):
     assert "DOMINO_LLM_GATEWAY_URL" in detail
     assert "LLM_API_KEY" in detail
     assert "LLM_BASE_URL" in detail
+
+
+def _failing_route(monkeypatch, error):
+    monkeypatch.setattr(chat_routes, "is_chat_configured", lambda: True)
+    monkeypatch.setattr(chat_routes, "get_passthrough_token", lambda: "visitor-jwt")
+    monkeypatch.setattr(chat_routes, "get_session_id", lambda: "user-1")
+
+    async def failing_agent_response(message, session_id=None, authorization_header=None):
+        raise error
+
+    monkeypatch.setattr(chat_routes, "get_agent_response", failing_agent_response)
+    return _chat_app().test_client().post("/chat", json={"message": "hello"})
+
+
+def test_chat_route_reports_an_llm_http_error_as_such_not_as_not_configured(monkeypatch):
+    """pydantic-ai's ModelHTTPError is a RuntimeError: it used to be labelled NotConfigured."""
+    from pydantic_ai.exceptions import ModelHTTPError
+
+    gateway_body = {"detail": {"error": {
+        "message": "ValidationException: Expected toolResult blocks at messages.2.content",
+        "type": "bedrock_error",
+    }}}
+    response = _failing_route(
+        monkeypatch, ModelHTTPError(status_code=400, model_name="bedrock_sonnet", body=gateway_body)
+    )
+
+    assert response.status_code == 500
+    payload = response.get_json()
+    assert payload["error"] == "The LLM service returned an error"
+    assert payload["error_type"] == "LLMServiceError"
+    assert payload["error_detail"] == (
+        "HTTP 400 from model bedrock_sonnet: "
+        "ValidationException: Expected toolResult blocks at messages.2.content"
+    )
+    assert chat_agent._passthrough_token_var.get() is None
+
+
+def test_chat_route_reports_an_unreachable_llm(monkeypatch):
+    from pydantic_ai.exceptions import ModelAPIError
+
+    response = _failing_route(monkeypatch, ModelAPIError(model_name="m", message="Connection error."))
+
+    assert response.status_code == 500
+    assert response.get_json()["error_type"] == "LLMServiceUnavailable"
+
+
+def test_chat_route_still_reports_not_configured(monkeypatch):
+    response = _failing_route(monkeypatch, chat_agent.ChatNotConfiguredError(chat_agent.NOT_CONFIGURED_ERROR))
+
+    assert response.status_code == 503
+    assert response.get_json()["error_type"] == "NotConfigured"
+
+
+def test_chat_route_does_not_call_other_runtime_errors_not_configured(monkeypatch):
+    response = _failing_route(monkeypatch, RuntimeError("something else"))
+
+    assert response.status_code == 500
+    assert response.get_json()["error_type"] == "RuntimeError"
+
+
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        ({"message": "Invalid model", "type": "invalid_request_error"}, "Invalid model"),
+        ({"detail": {"error": {"message": "nested"}}}, "nested"),
+        ({"detail": {"other": {}}, "error": {"message": "second branch"}}, "second branch"),
+        ({"detail": "plain"}, "{'detail': 'plain'}"),
+        ("text body", "text body"),
+        (None, "no details"),
+    ],
+)
+def test_llm_error_message_finds_the_most_specific_text(body, expected):
+    assert chat_routes.llm_error_message(body) == expected

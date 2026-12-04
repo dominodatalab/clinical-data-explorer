@@ -10,9 +10,11 @@ import logging
 import traceback
 
 from flask import Blueprint, jsonify, request
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
 
 from chat_agent import (
     NOT_CONFIGURED_ERROR_DETAIL,
+    ChatNotConfiguredError,
     clear_history,
     get_agent_response,
     get_history,
@@ -28,6 +30,30 @@ from backend.session import get_session_id
 logger = logging.getLogger(__name__)
 
 bp = Blueprint('chat', __name__)
+
+
+def llm_error_message(body) -> str:
+    """The most specific error text in an LLM error body.
+
+    Providers nest it differently: OpenAI sends `{"message": ...}`, the Domino LLM
+    Gateway `{"detail": {"error": {"message": ...}}}`. Falls back to the whole body.
+    """
+    if body is None:
+        return 'no details'
+    return _find_message(body) or str(body)
+
+
+def _find_message(value):
+    if not isinstance(value, dict):
+        return None
+    message = value.get('message')
+    if isinstance(message, str) and message:
+        return message
+    for child in value.values():
+        found = _find_message(child)
+        if found:
+            return found
+    return None
 
 
 @bp.route('/chat/status', methods=['GET'])
@@ -97,14 +123,31 @@ def chat():
         if agent_response.get('notice'):
             payload['notice'] = agent_response['notice']
         return jsonify(payload)
-    except RuntimeError as e:
-        # Chat not configured error
+    except ChatNotConfiguredError as e:
         logger.warning(f"Chat not configured: {str(e)}")
         return jsonify({
             'error': 'Chat is not configured',
             'error_detail': str(e),
             'error_type': 'NotConfigured'
         }), 503
+    except ModelHTTPError as e:
+        # The LLM (or the LLM Gateway in front of it) answered with an error status.
+        # Chat is configured; show what the LLM service said. 500 rather than 502,
+        # so it can't be mistaken for a failure of the Domino proxy in front of the app.
+        error_detail = f"HTTP {e.status_code} from model {e.model_name}: {llm_error_message(e.body)}"
+        logger.error(f"LLM service error: {error_detail}")
+        return jsonify({
+            'error': 'The LLM service returned an error',
+            'error_detail': error_detail,
+            'error_type': 'LLMServiceError'
+        }), 500
+    except ModelAPIError as e:
+        logger.error(f"Could not reach the LLM service: {e}")
+        return jsonify({
+            'error': 'Could not reach the LLM service',
+            'error_detail': str(e),
+            'error_type': 'LLMServiceUnavailable'
+        }), 500
     except Exception as e:
         # Log the full exception with traceback
         error_msg = f"Error getting agent response: {str(e)}"

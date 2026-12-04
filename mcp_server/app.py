@@ -95,6 +95,46 @@ class UnhandledExceptionMiddleware:
             await response(scope, receive, send)
 
 
+def drop_response_after_stream(app):
+    """Wrap an ASGI app so a second response on the same request is dropped.
+
+    `fastapi_mcp`'s SSE endpoint writes the event stream straight to the ASGI
+    `send`, then returns None. When the stream ends (the agent disconnects at the
+    end of every chat turn), FastAPI serializes that None and sends a second
+    response, `null` (4 bytes). `SessionMiddleware`, a `BaseHTTPMiddleware`, then
+    fails an assertion and logs a long "Unhandled MCP server error" traceback
+    that is only noise. Nothing can be sent once the stream has started anyway.
+    """
+
+    async def wrapped(scope, receive, send):
+        started = False
+        dropping = False
+
+        async def send_once(message):
+            nonlocal started, dropping
+            if message["type"] == "http.response.start":
+                if started:
+                    dropping = True
+                    logger.debug("Dropped a second response after the MCP event stream ended")
+                    return
+                started = True
+            elif dropping and message["type"] == "http.response.body":
+                return
+            await send(message)
+
+        await app(scope, receive, send_once)
+
+    return wrapped
+
+
+def _guard_mcp_stream_route(app: FastAPI, mount_path: str = "/mcp") -> None:
+    for route in app.router.routes:
+        if getattr(route, "path", None) == mount_path and "GET" in (getattr(route, "methods", None) or ()):
+            route.app = drop_response_after_stream(route.app)
+            return
+    raise RuntimeError(f"MCP event stream route GET {mount_path} not found")
+
+
 def create_app() -> FastAPI:
     """Construct and fully wire a fresh MCP server FastAPI instance.
 
@@ -153,6 +193,7 @@ def create_app() -> FastAPI:
         headers=["authorization", "x-session-id", PREVIEW_HEADER],
     )
     mcp.mount()
+    _guard_mcp_stream_route(app)
     # Exposed so tests and tooling can inspect the tool catalog without a live MCP connection.
     app.state.mcp = mcp
 

@@ -3,6 +3,7 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings
 
+from pydantic_ai.exceptions import ModelAPIError
 from pydantic_ai.mcp import MCPServerSSE
 from pydantic_ai.messages import ToolCallPart, ToolReturnPart
 import chat_agent_message_cache
@@ -58,6 +59,33 @@ NOT_CONFIGURED_ERROR_DETAIL = (
     '  • Local Ollama:      LLM_BASE_URL + LLM_MODEL'
 )
 NOT_CONFIGURED_ERROR = f'Chat is not configured. {NOT_CONFIGURED_ERROR_DETAIL}'
+
+
+class ChatNotConfiguredError(RuntimeError):
+    """Chat has no usable LLM configuration. The route answers it with a 503.
+
+    A dedicated type, because pydantic-ai's LLM errors (`ModelHTTPError` and
+    friends) are RuntimeErrors too: catching RuntimeError labelled every Gateway
+    400 "Chat is not configured" and sent people to check settings that were fine.
+    """
+
+# Shown to the user when the MCP data server can't be reached and the reply comes
+# from an agent without data tools, so they don't take its answer for a statement
+# about their dataset.
+TOOLS_UNAVAILABLE_NOTICE = (
+    'Data tools are temporarily unavailable, so this answer was written without access to '
+    'your dataset. Try again in a moment. If it keeps happening, ask the app administrator '
+    'to check the app logs.'
+)
+
+# Given to every agent that runs without data tools. The data reaches the model only
+# through those tools; without this it truthfully says it has no tools or dataset,
+# which reads as "your data didn't load".
+NO_TOOLS_INSTRUCTIONS = (
+    "Your data tools are unavailable for this reply, so you cannot see the user's dataset. "
+    "If the user asks about their data, say briefly that the data tools are unavailable "
+    "right now. Do not say that no dataset is loaded, and do not guess at its contents."
+)
 
 # Shown to the user when the chat tool policy file can't be trusted: the agent
 # runs without any MCP data tools rather than guessing what is allowed.
@@ -406,6 +434,7 @@ def _create_agent_without_mcp(policy: ChatToolPolicy) -> Agent | None:
     agent = Agent(
         llm_model,
         system_prompt=SYSTEM_PROMPT,
+        instructions=NO_TOOLS_INSTRUCTIONS,
         history_processors=[make_policy_history_processor(policy)],
         retries=5,
         model_settings=ModelSettings(max_tokens=LLM_MAX_OUTPUT_TOKENS),
@@ -570,15 +599,17 @@ async def get_agent_response(message: str, session_id: str = 'default', authoriz
     """
 
     if not is_chat_configured():
-        raise RuntimeError(NOT_CONFIGURED_ERROR)
+        raise ChatNotConfiguredError(NOT_CONFIGURED_ERROR)
 
     current_agent = _create_agent_for_session(session_id, authorization_header)
     if current_agent is None:
-        raise RuntimeError(NOT_CONFIGURED_ERROR)
+        raise ChatNotConfiguredError(NOT_CONFIGURED_ERROR)
 
     message_history = chat_agent_message_cache.get_messages(session_id)
 
     logger.info(f"Starting agent response for Domino user {session_id[:8]}...")
+
+    notice = getattr(current_agent, 'policy_notice', None)
 
     try:
         logger.debug("Connecting to MCP servers...")
@@ -586,13 +617,21 @@ async def get_agent_response(message: str, session_id: str = 'default', authoriz
             async with current_agent:
                 logger.debug("Running agent with message...")
                 result = await current_agent.run(message, message_history=message_history)
+        except ModelAPIError:
+            # The LLM service failed (an HTTP error status, or unreachable), not the
+            # MCP connection. Retrying without data tools would hide the error and
+            # return an answer written without the data, so let the route report it.
+            # Anything else keeps the fallback: a tool that kept failing, for one, so
+            # the full errors of failed "hide output from AI" tools still reach the user.
+            raise
         except Exception as mcp_error:
             logger.warning(f"MCP server connection failed: {mcp_error}")
             logger.info("Falling back to agent without MCP servers...")
             fallback_agent = _create_agent_without_mcp(getattr(current_agent, 'policy', None) or _deny_all_policy())
             if fallback_agent is None:
-                raise RuntimeError(NOT_CONFIGURED_ERROR)
+                raise ChatNotConfiguredError(NOT_CONFIGURED_ERROR)
             result = await fallback_agent.run(message, message_history=message_history)
+            notice = notice or TOOLS_UNAVAILABLE_NOTICE
 
         logger.debug("Agent run completed successfully")
 
@@ -609,7 +648,6 @@ async def get_agent_response(message: str, session_id: str = 'default', authoriz
             result.new_messages(),
             policy_toolset.hidden_errors if policy_toolset is not None else None,
         )
-        notice = getattr(current_agent, 'policy_notice', None)
         if notice:
             response_payload['notice'] = notice
 
