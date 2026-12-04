@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 from cachetools import LRUCache
 import pytest
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior
 from pydantic_ai.messages import ModelResponse, TextPart
 
 import chat_agent
@@ -281,7 +282,7 @@ def test_get_history_returns_ui_transcript_with_chart_payloads():
 
 
 def test_get_agent_response_raises_when_chat_is_not_configured():
-    with pytest.raises(RuntimeError, match="Chat is not configured"):
+    with pytest.raises(chat_agent.ChatNotConfiguredError, match="Chat is not configured"):
         asyncio.run(chat_agent.get_agent_response("hello", session_id="session-1"))
 
 
@@ -481,7 +482,13 @@ def test_get_agent_response_falls_back_when_mcp_context_fails(monkeypatch):
         chat_agent.get_agent_response("hello", session_id="session-1")
     )
 
-    assert response == {"text": "plain response", "charts": [], "user_only_results": []}
+    # The user is told the answer was written without their data.
+    assert response == {
+        "text": "plain response",
+        "charts": [],
+        "user_only_results": [],
+        "notice": chat_agent.TOOLS_UNAVAILABLE_NOTICE,
+    }
     assert mcp_agent.run_calls == []
     assert fallback_agent.run_calls == [
         {
@@ -491,6 +498,68 @@ def test_get_agent_response_falls_back_when_mcp_context_fails(monkeypatch):
         }
     ]
     assert chat_agent.get_message_histories()["session-1"] == ["new-message"]
+
+
+class FailingRunAgent(FakeAgent):
+    def __init__(self, error):
+        super().__init__(result=None)
+        self.error = error
+
+    async def run(self, message, message_history=None):
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ModelHTTPError(
+            status_code=400,
+            model_name="bedrock_sonnet",
+            body={"detail": {"error": {"message": "ValidationException: Expected toolResult blocks"}}},
+        ),
+        ModelAPIError(model_name="bedrock_sonnet", message="Connection error."),
+    ],
+    ids=["llm-http-error", "llm-unreachable"],
+)
+def test_llm_errors_are_raised_instead_of_retrying_without_tools(monkeypatch, error):
+    """A failed LLM request is not an MCP connection failure. Retrying without data
+    tools hid the Gateway's 400 and got a truthful "I can't see any data" reply."""
+    chat_agent.chat_agent_message_cache.add_messages("session-1", ["old-message"])
+    built_fallbacks = []
+
+    monkeypatch.setattr(chat_agent, "is_chat_configured", lambda: True)
+    monkeypatch.setattr(
+        chat_agent, "_create_agent_for_session",
+        lambda session_id, authorization_header=None: FailingRunAgent(error),
+    )
+    monkeypatch.setattr(chat_agent, "_create_agent_without_mcp", lambda policy: built_fallbacks.append(policy))
+
+    with pytest.raises(type(error)):
+        asyncio.run(chat_agent.get_agent_response("hello", session_id="session-1"))
+
+    assert built_fallbacks == []
+    assert chat_agent.get_message_histories()["session-1"] == ["old-message"]
+
+
+def test_a_run_that_fails_for_other_reasons_still_falls_back(monkeypatch):
+    """Only LLM service errors skip the fallback. A tool that kept failing still gets an
+    answer, so the full errors of failed "hide output from AI" tools still reach the user."""
+    result = FakeResult("plain response", ["new-message"])
+    fallback_agent = FakeAgent(result)
+
+    monkeypatch.setattr(chat_agent, "is_chat_configured", lambda: True)
+    monkeypatch.setattr(
+        chat_agent, "_create_agent_for_session",
+        lambda session_id, authorization_header=None: FailingRunAgent(
+            UnexpectedModelBehavior("Tool 'describe' exceeded max retries count of 5")
+        ),
+    )
+    monkeypatch.setattr(chat_agent, "_create_agent_without_mcp", lambda policy: fallback_agent)
+
+    response = asyncio.run(chat_agent.get_agent_response("hello", session_id="session-1"))
+
+    assert response["text"] == "plain response"
+    assert len(fallback_agent.run_calls) == 1
 
 
 def test_create_agent_for_session_uses_authorization_header_for_mcp_connection(monkeypatch):
@@ -850,6 +919,45 @@ def test_mcp_failure_fallback_still_redacts_outputs_of_restricted_tools(wired_ag
     assert USER_ONLY_PLACEHOLDER.format(tool="mean_age") in second.serialized()
 
 
+def test_mcp_failure_fallback_tells_the_model_and_the_user_that_tools_are_unavailable(wired_agent, monkeypatch):
+    model = wired_agent([])
+
+    class Unreachable(FunctionToolset):
+        async def __aenter__(self):
+            raise RuntimeError("mcp unavailable")
+
+    monkeypatch.setattr(chat_agent, "MCPServerSSE", lambda url, headers: Unreachable())
+    response = asyncio.run(chat_agent.get_agent_response("what is in my data?", session_id="s-mcp-notice"))
+
+    assert model.tool_names == [[]]
+    assert model.requests[-1][-1].instructions == chat_agent.NO_TOOLS_INSTRUCTIONS
+    assert response["notice"] == chat_agent.TOOLS_UNAVAILABLE_NOTICE
+
+
+def test_gateway_400_after_tool_calls_reaches_the_route_through_the_real_agent(wired_agent, monkeypatch):
+    """The customer's sequence: tools run, then the LLM request carrying their results fails."""
+    wired_agent([])
+    calls = []
+
+    def respond(messages, info):
+        calls.append([tool.name for tool in info.function_tools])
+        if len(calls) == 1:
+            return ModelResponse(parts=[
+                ToolCallPart("mean_age", {}, tool_call_id="call-1"),
+                ToolCallPart("head", {"rows": 1}, tool_call_id="call-2"),
+            ])
+        raise ModelHTTPError(status_code=400, model_name="bedrock_sonnet", body={"message": "Expected toolResult blocks"})
+
+    monkeypatch.setattr(chat_agent, "_get_llm_model", lambda: FunctionModel(respond))
+
+    with pytest.raises(ModelHTTPError):
+        asyncio.run(chat_agent.get_agent_response("two tools at once", session_id="s-gateway-400"))
+
+    assert len(calls) == 2  # no third, tool-less request
+    assert all(names for names in calls)
+    assert chat_agent.get_message_histories().get("s-gateway-400", []) == []
+
+
 def test_valid_policy_has_no_notice(wired_agent, tmp_path):
     _write_policy(tmp_path, {})
     wired_agent([])
@@ -909,3 +1017,47 @@ def test_broken_settings_mount_keeps_the_default_tools(wired_agent, fresh_policy
 
     assert sorted(model.tool_names[0]) == ["fails", "head", "mean_age"]
     assert "notice" not in response
+
+
+def test_failed_user_only_tool_errors_still_reach_the_user_when_the_tool_keeps_failing(wired_agent, tmp_path):
+    """Policy layer + fallback: the model only ever gets the model-safe error, the user gets
+    the full one, even when the tool fails until the run gives up and the fallback answers."""
+    _write_policy(tmp_path, {"fails": "user_only"})
+    model = wired_agent([("fails", {})] * 6)  # one more than the agent's 5 retries
+
+    response = asyncio.run(chat_agent.get_agent_response("go", session_id="s-keeps-failing"))
+
+    assert response["text"] == "All done"
+    errors = [r for r in response["user_only_results"] if r.get("is_error")]
+    assert errors and all("bad value Placebo" in e["error"] for e in errors)
+    assert "Placebo" not in json.dumps([str(m) for request in model.requests for m in request])
+
+
+def _turn(n, tool_calls):
+    """One chat turn as pydantic-ai stores it: prompt, tool rounds, answer."""
+    messages = [ModelRequest(parts=[RealUserPromptPart(f"question {n}")])]
+    for i in range(tool_calls):
+        call_id = f"t{n}-{i}"
+        messages.append(ModelResponse(parts=[ToolCallPart("mean_age", {}, tool_call_id=call_id)]))
+        messages.append(ModelRequest(parts=[ToolReturnPart("mean_age", {"mean": 1}, tool_call_id=call_id)]))
+    messages.append(ModelResponse(parts=[TextPart(f"answer {n}")]))
+    return messages
+
+
+def test_history_cap_never_keeps_a_tool_result_without_its_tool_call():
+    chat_agent.chat_agent_config.CHAT_AGENT_MESSAGE_HISTORY_CAP = 5
+    # Turn 1 has 6 messages, turn 2 has 4. Cutting to the last 5 would start inside turn 1.
+    history = chat_agent.chat_agent_message_cache.add_messages("s-cap", _turn(1, 2) + _turn(2, 1))
+
+    assert len(history) == 4
+    first = history[0]
+    assert isinstance(first, ModelRequest) and isinstance(first.parts[0], RealUserPromptPart)
+    assert first.parts[0].content == "question 2"
+
+
+def test_history_cap_keeps_an_exact_turn_boundary_untouched():
+    chat_agent.chat_agent_config.CHAT_AGENT_MESSAGE_HISTORY_CAP = 4
+    history = chat_agent.chat_agent_message_cache.add_messages("s-cap-exact", _turn(1, 1) + _turn(2, 1))
+
+    assert [type(m).__name__ for m in history] == ["ModelRequest", "ModelResponse", "ModelRequest", "ModelResponse"]
+    assert history[0].parts[0].content == "question 2"
