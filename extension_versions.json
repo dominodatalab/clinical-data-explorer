@@ -32,6 +32,14 @@
       "isProvisional": false,
       "minDominoVersion": "6.3.0",
       "testedWithDominoVersions": ["6.3.1", "6.3.2", "6.4.0", "7.0.0"]
+    },
+    {
+      "manifestSchemaVersion": 1,
+      "version": "1.1.2",
+      "releaseTag": "v1.1.2",
+      "isProvisional": false,
+      "minDominoVersion": "6.3.0",
+      "testedWithDominoVersions": ["7.0.0"]
     }
   ]
 }
